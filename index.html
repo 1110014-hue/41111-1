@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>極限狙擊訓練場 - 射擊遊戲</title>
+    <!-- 載入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 載入 Tone.js 聲音庫 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+    <!-- 載入 Firebase 函式庫 -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, query, collection, onSnapshot, orderBy, limit, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 設定 Firebase Debug Log
+        setLogLevel('debug');
+
+        // 檢查全域變數
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let app;
+        let userId = null;
+
+        // 將必要的 Firebase 函式暴露給全域環境
+        window.initializeFirebase = async function() {
+            if (!firebaseConfig) {
+                console.error("Firebase configuration is missing. Cannot initialize Firebase.");
+                document.getElementById('firebase-status').textContent = '無法連接 Firebase。請檢查環境配置。';
+                return;
+            }
+
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // 嘗試使用自定義 token 登入，否則匿名登入
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        console.log("Firebase Auth Success. User ID:", userId);
+                        document.getElementById('firebase-status').textContent = `已登入：${userId}`;
+                        window.db = db; // 暴露 db 和 userId
+                        window.userId = userId;
+                        window.startGameAfterAuth(); // 認證成功後啟動遊戲
+                    } else {
+                        // 如果沒有用戶，但我們需要一個 ID 來儲存本地高分
+                        userId = crypto.randomUUID();
+                        console.log("Firebase Auth Anonymous/Fallback. User ID:", userId);
+                        document.getElementById('firebase-status').textContent = `已匿名登入/本地ID：${userId}`;
+                        window.db = db;
+                        window.userId = userId;
+                        window.startGameAfterAuth(); // 認證成功後啟動遊戲
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Initialization or Sign-in Error:", error);
+                document.getElementById('firebase-status').textContent = `Firebase 錯誤: ${error.message}`;
+            }
+        };
+
+        // 暴露 Firestore 相關功能給全域
+        window.saveHighScore = async function(score) {
+            if (!window.db || !window.userId) {
+                console.warn("Firestore not ready. Cannot save score.");
+                return;
+            }
+
+            const scoresRef = collection(window.db, 'artifacts', appId, 'public', 'data', 'sniper_scores');
+            
+            // 每個用戶只儲存一個最高紀錄
+            const docRef = doc(scoresRef, window.userId);
+
+            try {
+                // 使用 merge: true 確保只更新 score 欄位，如果 score 更高
+                const currentDoc = await getDoc(docRef);
+                const currentScore = currentDoc.exists() ? currentDoc.data().score : 0;
+
+                if (score > currentScore) {
+                     await setDoc(docRef, {
+                        userId: window.userId,
+                        score: score,
+                        timestamp: serverTimestamp() // 使用伺服器時間戳
+                    }, { merge: true });
+                    console.log("New high score saved successfully for user:", window.userId);
+                } else {
+                    console.log("Current score is not higher than saved score. No update needed.");
+                }
+
+            } catch (e) {
+                console.error("Error saving high score: ", e);
+            }
+        };
+
+        window.setupHighScoreListener = function() {
+            if (!window.db) {
+                console.warn("Firestore not ready. Cannot setup listener.");
+                return;
+            }
+
+            const scoresRef = collection(window.db, 'artifacts', appId, 'public', 'data', 'sniper_scores');
+            
+            const q = query(scoresRef, orderBy("score", "desc"), limit(5));
+
+            onSnapshot(q, (snapshot) => {
+                const highScores = [];
+                snapshot.forEach((doc) => {
+                    const data = doc.data();
+                    highScores.push({ id: data.userId, score: data.score });
+                });
+
+                window.updateHighScoreDisplay(highScores);
+            }, (error) => {
+                console.error("Error listening to high scores:", error);
+            });
+        };
+
+    </script>
+    <style>
+        /* 引入 Inter 字體 */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #1a1a1a;
+            color: #e5e5e5;
+            overflow: hidden; /* 防止滾動條影響遊戲 */
+        }
+        
+        #game-container {
+            width: 100%;
+            max-width: 1000px;
+            height: 60vh;
+            min-height: 400px;
+            margin: 20px auto;
+            position: relative;
+            background-color: #333;
+            /* 增加一個網格紋理來模擬戰場背景 */
+            background-image: 
+                linear-gradient(0deg, transparent 24%, rgba(0, 0, 0, 0.1) 25%, rgba(0, 0, 0, 0.1) 26%, transparent 27%, transparent 74%, rgba(0, 0, 0, 0.1) 75%, rgba(0, 0, 0, 0.1) 76%, transparent 77%, transparent),
+                linear-gradient(90deg, transparent 24%, rgba(0, 0, 0, 0.1) 25%, rgba(0, 0, 0, 0.1) 26%, transparent 27%, transparent 74%, rgba(0, 0, 0, 0.1) 75%, rgba(0, 0, 0, 0.1) 76%, transparent 77%, transparent);
+            background-size: 50px 50px;
+            border: 4px solid #555;
+            border-radius: 12px;
+            box-shadow: 0 0 20px rgba(0, 0, 0, 0.5);
+            cursor: none; /* 隱藏系統鼠標 */
+            overflow: hidden;
+        }
+
+        /* 準星樣式 (Reticle) */
+        #reticle {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 50px;
+            height: 50px;
+            transform: translate(-50%, -50%);
+            pointer-events: none; /* 允許點擊穿透 */
+            transition: transform 0.05s linear; /* 平滑移動 */
+            z-index: 100;
+        }
+
+        .crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 100%;
+            height: 100%;
+            border: 2px solid #00ff00; /* 綠色準星，更專業 */
+            border-radius: 50%;
+            box-shadow: 0 0 10px rgba(0, 255, 0, 0.7);
+        }
+
+        .crosshair::before, .crosshair::after {
+            content: '';
+            position: absolute;
+            background-color: #00ff00;
+        }
+
+        .crosshair::before { /* 垂直線 */
+            width: 2px;
+            height: 100%;
+            left: 50%;
+            top: 0;
+            transform: translateX(-50%);
+        }
+
+        .crosshair::after { /* 水平線 */
+            height: 2px;
+            width: 100%;
+            top: 50%;
+            left: 0;
+            transform: translateY(-50%);
+        }
+
+        /* 目標物樣式 (Target) */
+        .target {
+            position: absolute;
+            background-color: #ff5722; /* 鮮豔的橙紅色目標 */
+            border-radius: 50%;
+            opacity: 1;
+            transition: opacity 0.1s ease-out, transform 0.3s ease-out;
+            box-shadow: 0 0 10px rgba(255, 87, 34, 0.8);
+            cursor: none; /* 目標不影響鼠標 */
+            z-index: 50;
+            /* 讓移動目標看起來更像一個實體 */
+            border: 2px solid #d84315;
+        }
+
+        .target.hit {
+            opacity: 0;
+            transform: scale(2.0); /* 被擊中時快速放大並消失 */
+            background-color: #4caf50; /* 綠色，表示命中 */
+        }
+
+        /* 訊息彈窗 */
+        #message-box {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            padding: 20px 40px;
+            background-color: rgba(0, 0, 0, 0.9);
+            border: 3px solid #00ff00;
+            border-radius: 8px;
+            text-align: center;
+            font-size: 1.5rem;
+            color: #00ff00;
+            z-index: 200;
+            display: none;
+            box-shadow: 0 0 30px rgba(0, 255, 0, 0.8);
+        }
+
+        /* 響應式調整 */
+        @media (max-width: 768px) {
+            #game-container {
+                height: 50vh;
+                min-height: 300px;
+                margin: 10px;
+            }
+            .crosshair {
+                width: 40px;
+                height: 40px;
+            }
+            /* 目標物在移動版本中保持一致，不縮小太多 */
+            .target {
+                width: 30px; 
+                height: 30px;
+            }
+        }
+    </style>
+</head>
+<body class="p-4">
+
+    <div class="max-w-4xl mx-auto">
+        <h1 class="text-4xl font-bold text-center mb-4 text-red-500 tracking-wider">極限狙擊訓練場</h1>
+        
+        <div class="flex flex-wrap justify-between items-start mb-4 p-4 bg-gray-800 rounded-lg shadow-inner gap-4">
+            <div class="text-xl font-bold">
+                分數: <span id="score" class="text-green-400">0</span>
+            </div>
+            <div class="text-xl font-bold">
+                時間: <span id="timer" class="text-yellow-400">45</span> 秒
+            </div>
+             <div class="text-xl font-bold">
+                連擊: <span id="combo" class="text-purple-400">0</span>
+            </div>
+            <button id="start-button" class="px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg shadow-lg transition duration-200 flex-grow sm:flex-grow-0">
+                開始訓練
+            </button>
+        </div>
+
+        <!-- 遊戲區域 -->
+        <div id="game-container" class="relative">
+            <!-- 準星，由 JavaScript 控制位置 -->
+            <div id="reticle">
+                <div class="crosshair"></div>
+            </div>
+        </div>
+
+        <!-- 訊息彈窗 -->
+        <div id="message-box" class="hidden">
+            <p id="message-text"></p>
+            <button id="message-ok" class="mt-4 px-6 py-2 bg-red-600 hover:bg-red-700 rounded-lg text-white font-semibold shadow-md">
+                確定
+            </button>
+        </div>
+        
+        <!-- 高分榜和 Firebase 狀態 -->
+        <div class="mt-8 p-4 bg-gray-800 rounded-lg shadow-lg">
+            <h2 class="text-2xl font-bold mb-3 text-white">高分榜 (多人共享)</h2>
+            <div id="high-scores" class="text-sm font-mono space-y-1">
+                <p>載入中...</p>
+            </div>
+            <p id="firebase-status" class="mt-3 text-xs text-gray-400"></p>
+        </div>
+    </div>
+
+    <script>
+        // Tone.js Synth for sound effects
+        let synth;
+        try {
+            // 使用 FM Synth 模擬一個短促的射擊/命中聲
+            synth = new Tone.FMSynth({
+                modulationIndex: 10,
+                envelope: {
+                    attack: 0.001,
+                    decay: 0.2,
+                    sustain: 0.01,
+                    release: 0.1
+                },
+                oscillator: { type: "square" },
+                modulation: { type: "sine" }
+            }).toDestination();
+            console.log("Tone.js initialized successfully.");
+        } catch(e) {
+            console.error("Tone.js initialization failed:", e);
+            synth = { triggerAttackRelease: () => {} }; // 失敗時提供空函式
+        }
+
+        // --- 遊戲常數 (極限模式) ---
+        const GAME_DURATION = 45; // 遊戲時間 45 秒 (更快節奏)
+        const INITIAL_TARGET_SIZE = 35;  // 目標物大小 (px)
+        const TARGET_SPAWN_INTERVAL = 1000; // 毫秒 (更快生成)
+        const MAX_TARGET_SPEED = 2.5; // 像素/幀 (移動速度)
+        const MISS_PENALTY = 5; // 錯失懲罰分數
+
+        // --- 遊戲狀態 ---
+        let gameRunning = false;
+        let score = 0;
+        let timeLeft = GAME_DURATION;
+        let targets = [];
+        let targetIdCounter = 0;
+        let comboStreak = 0;
+        
+        // --- 計時和循環 IDs ---
+        let spawnIntervalId = null;
+        let timerIntervalId = null;
+        let animationFrameId = null; 
+        let lastTime = 0; 
+
+        // DOM 元素
+        const gameContainer = document.getElementById('game-container');
+        const reticle = document.getElementById('reticle');
+        const scoreDisplay = document.getElementById('score');
+        const timerDisplay = document.getElementById('timer');
+        const comboDisplay = document.getElementById('combo');
+        const startButton = document.getElementById('start-button');
+        const highScoresDisplay = document.getElementById('high-scores');
+        const messageBox = document.getElementById('message-box');
+        const messageText = document.getElementById('message-text');
+        const messageOkButton = document.getElementById('message-ok');
+
+        // --- Tone.js 聲音函式 ---
+        function playHitSound() {
+            try {
+                // 播放一個高頻的聲音來代表命中
+                synth.triggerAttackRelease("C5", "8n");
+            } catch(e) {
+                console.error("Failed to play sound:", e);
+            }
+        }
+        
+        function playMissSound() {
+            try {
+                // 播放一個較低的頻率來代表射失/懲罰
+                synth.triggerAttackRelease("C3", "16n");
+            } catch(e) {
+                console.error("Failed to play miss sound:", e);
+            }
+        }
+        
+        // --- 遊戲循環 (處理移動) ---
+        /**
+         * 主遊戲循環，處理目標物移動和邊界碰撞。
+         */
+        function gameLoop(timestamp) {
+            if (!gameRunning) return;
+
+            // 計算 delta time (幀間時間差)
+            if (!lastTime) lastTime = timestamp;
+            const deltaTime = timestamp - lastTime;
+            lastTime = timestamp;
+            
+            // 根據幀間時間調整速度，以保持在不同設備上的移動速度一致
+            const speedFactor = deltaTime / 16.66; // 假設 60 FPS (1000/60 ~ 16.66ms)
+
+            const gameRect = gameContainer.getBoundingClientRect();
+            const maxX = gameRect.width - INITIAL_TARGET_SIZE;
+            const maxY = gameRect.height - INITIAL_TARGET_SIZE;
+
+            targets.forEach(target => {
+                // 1. 更新位置
+                target.x += target.dx * speedFactor;
+                target.y += target.dy * speedFactor;
+
+                // 2. 邊界碰撞檢測與反轉
+                let changed = false;
+                if (target.x < 0 || target.x > maxX) {
+                    target.dx *= -1;
+                    target.x = Math.max(0, Math.min(target.x, maxX));
+                    changed = true;
+                }
+
+                if (target.y < 0 || target.y > maxY) {
+                    target.dy *= -1;
+                    target.y = Math.max(0, Math.min(target.y, maxY));
+                    changed = true;
+                }
+                
+                // 3. 更新 DOM
+                target.element.style.left = `${target.x}px`;
+                target.element.style.top = `${target.y}px`;
+            });
+
+            animationFrameId = requestAnimationFrame(gameLoop);
+        }
+
+        // --- 遊戲邏輯 ---
+
+        /**
+         * 在遊戲區域隨機生成一個目標物。
+         */
+        function spawnTarget() {
+            if (!gameRunning) return;
+
+            const rect = gameContainer.getBoundingClientRect();
+            const maxX = rect.width - INITIAL_TARGET_SIZE;
+            const maxY = rect.height - INITIAL_TARGET_SIZE;
+
+            const x = Math.max(0, Math.random() * maxX);
+            const y = Math.max(0, Math.random() * maxY);
+            const id = targetIdCounter++;
+            
+            // 隨機生成移動速度 (不為零)
+            const randomSpeed = () => (Math.random() * MAX_TARGET_SPEED * 2) - MAX_TARGET_SPEED;
+            let dx = randomSpeed();
+            let dy = randomSpeed();
+
+            // 確保速度不是太慢
+            while (Math.abs(dx) + Math.abs(dy) < 1.0) {
+                dx = randomSpeed();
+                dy = randomSpeed();
+            }
+
+
+            const targetEl = document.createElement('div');
+            targetEl.className = 'target';
+            targetEl.id = `target-${id}`;
+            targetEl.style.width = `${INITIAL_TARGET_SIZE}px`;
+            targetEl.style.height = `${INITIAL_TARGET_SIZE}px`;
+            targetEl.style.left = `${x}px`;
+            targetEl.style.top = `${y}px`;
+
+            gameContainer.appendChild(targetEl);
+            targets.push({ 
+                id, 
+                x, 
+                y, 
+                dx, 
+                dy, 
+                size: INITIAL_TARGET_SIZE, 
+                element: targetEl 
+            });
+        }
+
+        /**
+         * 處理射擊邏輯
+         * @param {MouseEvent} event - 點擊事件
+         */
+        function handleShoot(event) {
+            if (!gameRunning) return;
+
+            const gameRect = gameContainer.getBoundingClientRect();
+            // 鼠標在遊戲區域內的座標
+            const clickX = event.clientX - gameRect.left;
+            const clickY = event.clientY - gameRect.top;
+            
+            let hit = false;
+            let hitTargetIndex = -1;
+
+            // 檢查是否命中目標
+            for (let i = targets.length - 1; i >= 0; i--) {
+                const target = targets[i];
+                
+                // 檢查點擊是否在目標圓形區域內
+                const centerX = target.x + target.size / 2;
+                const centerY = target.y + target.size / 2;
+                const distance = Math.sqrt(Math.pow(clickX - centerX, 2) + Math.pow(clickY - centerY, 2));
+
+                if (distance < target.size / 2) {
+                    hit = true;
+                    hitTargetIndex = i;
+                    break;
+                }
+            }
+
+            if (hit) {
+                const target = targets[hitTargetIndex];
+                
+                // 命中處理
+                playHitSound();
+                comboStreak++; // 連擊增加
+
+                // 計算得分 (基礎分 10 + 連擊獎勵)
+                let comboBonus = Math.floor(comboStreak / 5) * 5; 
+                let points = 10 + comboBonus; 
+                score += points;
+                
+                scoreDisplay.textContent = score;
+                comboDisplay.textContent = comboStreak;
+
+                // 視覺效果：標記為被擊中並移除
+                target.element.classList.add('hit');
+                setTimeout(() => target.element.remove(), 300); 
+                
+                targets.splice(hitTargetIndex, 1); // 從陣列中移除目標
+            } else {
+                // 射失處理 (Miss Penalty)
+                playMissSound();
+                comboStreak = 0; // 連擊歸零
+                comboDisplay.textContent = comboStreak;
+                
+                score = Math.max(0, score - MISS_PENALTY); // 扣分，最低為 0
+                scoreDisplay.textContent = score;
+            }
+        }
+
+        /**
+         * 更新準星位置
+         * @param {MouseEvent} event - 鼠標移動事件
+         */
+        function handleMouseMove(event) {
+            if (!gameRunning) return;
+
+            const rect = gameContainer.getBoundingClientRect();
+            const mouseX = event.clientX - rect.left;
+            const mouseY = event.clientY - rect.top;
+
+            // 確保準星不會超出遊戲區域
+            reticle.style.left = `${mouseX}px`;
+            reticle.style.top = `${mouseY}px`;
+        }
+
+        /**
+         * 遊戲計時器
+         */
+        function runTimer() {
+            timeLeft--;
+            timerDisplay.textContent = timeLeft;
+
+            if (timeLeft <= 0) {
+                clearInterval(timerIntervalId);
+                endGame();
+            }
+        }
+
+        /**
+         * 啟動遊戲
+         */
+        function startGame() {
+            if (gameRunning) return;
+
+            // 重置狀態
+            gameRunning = true;
+            score = 0;
+            timeLeft = GAME_DURATION;
+            targets = [];
+            targetIdCounter = 0;
+            comboStreak = 0; // 重置連擊
+
+            scoreDisplay.textContent = score;
+            timerDisplay.textContent = timeLeft;
+            comboDisplay.textContent = comboStreak; // 更新連擊顯示
+
+            startButton.disabled = true;
+            startButton.textContent = '進行中...';
+
+            // 清理舊的目標元素
+            gameContainer.querySelectorAll('.target').forEach(el => el.remove());
+
+            // 設定事件監聽器
+            gameContainer.addEventListener('mousemove', handleMouseMove);
+            gameContainer.addEventListener('click', handleShoot);
+            gameContainer.style.cursor = 'none';
+            reticle.style.display = 'block';
+
+            // 設定目標生成間隔
+            spawnIntervalId = setInterval(spawnTarget, TARGET_SPAWN_INTERVAL);
+
+            // 設定遊戲計時器
+            timerIntervalId = setInterval(runTimer, 1000);
+            
+            // 啟動遊戲循環 (移動)
+            lastTime = performance.now(); 
+            animationFrameId = requestAnimationFrame(gameLoop);
+        }
+
+        /**
+         * 結束遊戲
+         */
+        function endGame() {
+            gameRunning = false;
+            clearInterval(spawnIntervalId);
+            cancelAnimationFrame(animationFrameId); // 停止遊戲循環
+            clearInterval(timerIntervalId); // 確保計時器停止
+
+            gameContainer.removeEventListener('mousemove', handleMouseMove);
+            gameContainer.removeEventListener('click', handleShoot);
+            gameContainer.style.cursor = 'default';
+            reticle.style.display = 'none';
+            startButton.disabled = false;
+            startButton.textContent = '重新開始訓練';
+
+            // 清理所有剩餘目標
+            targets.forEach(target => target.element.remove());
+            targets = [];
+            
+            // 儲存高分
+            window.saveHighScore(score);
+
+            // 顯示遊戲結束訊息
+            showMessageBox(`極限訓練結束! 您的分數是: ${score}`, () => {
+                 // 關閉訊息後不做任何事
+            });
+        }
+        
+        /**
+         * 顯示自定義訊息框
+         * @param {string} message - 要顯示的訊息
+         * @param {function} callback - 按下確定後執行的函式
+         */
+        function showMessageBox(message, callback) {
+            messageText.textContent = message;
+            messageBox.classList.remove('hidden');
+            
+            // 清理舊的監聽器
+            messageOkButton.onclick = null;
+            
+            messageOkButton.onclick = () => {
+                messageBox.classList.add('hidden');
+                if (callback) callback();
+            };
+        }
+
+        // --- 高分榜 UI 更新 ---
+        window.updateHighScoreDisplay = function(highScores) {
+            highScoresDisplay.innerHTML = ''; // 清空舊列表
+
+            if (highScores.length === 0) {
+                highScoresDisplay.innerHTML = '<p class="text-gray-500">暫無紀錄。</p>';
+                return;
+            }
+
+            highScores.forEach((item, index) => {
+                const isCurrentUser = item.id === window.userId;
+                const listItem = document.createElement('p');
+                listItem.className = `flex justify-between p-1 rounded ${isCurrentUser ? 'bg-purple-900 font-bold text-purple-300' : 'text-gray-200'}`;
+                
+                // 為了簡潔，只顯示部分 ID
+                let userIdText = item.id.substring(0, 8) + '...';
+                if (isCurrentUser) {
+                    userIdText += ' (您)';
+                }
+                
+                listItem.innerHTML = `
+                    <span>${index + 1}. ${userIdText}</span>
+                    <span>${item.score} 分</span>
+                `;
+                highScoresDisplay.appendChild(listItem);
+            });
+        };
+
+        // --- 初始化 ---
+        
+        // 綁定開始按鈕事件
+        startButton.addEventListener('click', startGame);
+
+        // 啟動流程：Firebase 初始化 -> 認證成功/失敗 -> 啟動遊戲相關功能
+        window.startGameAfterAuth = function() {
+            console.log("Starting game features after authentication.");
+            window.setupHighScoreListener(); // 設置高分榜的即時監聽器
+            // 遊戲一開始處於停止狀態，等待用戶點擊 "開始訓練"
+        };
+        
+        // 在頁面載入時初始化 Firebase
+        window.onload = function() {
+            window.initializeFirebase();
+        };
+
+        // 確保在遊戲停止時隱藏準星
+        reticle.style.display = 'none';
+
+    </script>
+</body>
+</html>
